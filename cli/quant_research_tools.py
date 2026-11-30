@@ -1,6 +1,7 @@
 """Role-scoped native tool calls backed by the host experiment's dated catalogue."""
 import json
 import sys
+from hashlib import sha256
 
 from cli.etf_graph_tools import ResearchTools, ROLE_TOOLS
 
@@ -31,10 +32,14 @@ class QuantResearchTools:
                 "parameters": dict(params, properties=props)}}
 
     def names(self, role):
-        common = ["research_universe", "archived_reports", "training_bars", "development_market"]
+        common = ["research_universe", "archived_reports", "training_bars", "development_market", "auction_segments"]
         if role in ("research_manager_v2", "trader_v2", "risk_manager_v2", "bull", "bear", "safe_analyst_v2", "risky", "neutral"):
             return list(self.schemas)
         names = [*ROLE_TOOLS.get(role, ()), *common]
+        if role in ("news_analyst_v2", "sector", "market_analyst_v2") and self.funds:
+            names.append("lookup_filing")
+        if role == "sector":
+            names.append("get_research_feed")
         if role in ("market_analyst_v2", "index"):
             names.append("auction_outcomes")
         if role in ("financials", "fundamentals_analyst_v2", "news_analyst_v2", "sector", "sentiment"):
@@ -43,6 +48,8 @@ class QuantResearchTools:
 
     def preflight(self, role):
         if len(self.funds) == 1:
+            if role == "financials" and "lookup_filing" in self.catalog:
+                return "lookup_filing", {"query":"", "fund":self.funds[0]}
             query = ResearchTools.default_query(role, self.funds[0], self.day)
             if query and query[0] in self.catalog:
                 return query[0], dict(query[1], fund=self.funds[0])
@@ -60,13 +67,22 @@ class QuantResearchTools:
 
     @staticmethod
     def excerpt(value):
+        if isinstance(value, dict) and "summary" in value and "rows" in value:
+            if len(value["rows"]) > 1:
+                return dict(source=value["source"], summary=value["summary"], detail="用 auction_segments(day) 查看指定日完整价格")
+            return value
         text = json.dumps(value, ensure_ascii=False)
         if len(text) <= 4200:
             return value
+        if isinstance(value, dict) and isinstance(value.get("items"),list):
+            return {**value, "items":value["items"][:6], "shown":min(len(value["items"]),6),
+                    "detail":"原始查询保留完整返回；可缩窄日期继续查询"}
         return {"excerpt": text[:4000], "truncated":True}
 
-    def invoke(self, role, name, args):
+    def invoke(self, role, name, args, *, followup=None):
         if name not in self.names(role):
             raise ValueError("工具不在本角色的研究范围内")
-        self.emit("query", role=role, request={"tool":name, "arguments":args})
+        key = sha256(json.dumps([name, args], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12]
+        self.emit("query", role=role, evidence_id="E-" + key, request={"tool":name, "arguments":args},
+                  **({"followup":followup} if followup else {}))
         return json.loads(sys.stdin.readline())
