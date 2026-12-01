@@ -55,7 +55,7 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
     from quantumn.data.etf_research_facts import contradicts_financial_totals
     from quantumn.data.etf_attribution import attribution_conflicts
     from quantumn.research_followups import contradicted_lookups, event_receipts, evidence_brief, evidence_link, next_lead
-    from quantumn.auction_role_facts import fact_text, render_report, report_conflicts, role_facts
+    from quantumn.auction_role_facts import fact_text, receipt_observations, render_report, report_conflicts, role_facts
 
     from app.services.system_prompt_seed_service import _build_system_prompt_templates
     platform_prompts = {t["agent_name"]: t["content"]["system_prompt"] for t in _build_system_prompt_templates()}
@@ -65,6 +65,7 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
     reports = {}
     earlier_reports = {}
     fact_reviews = {}
+    role_deliveries = {}
     manager_evidence = set()
     turns, tools_used, views = [], {}, {}
     recent_queries = {}
@@ -100,6 +101,14 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
                  safe_opinion="参见 safe_analyst_v2", fundamentals_report="参见 etf_analyst_v2",
                  market_report="参见 market_analyst_v2", news_report="参见 news_analyst_v2")
 
+    def delivery(role):
+        return role_deliveries.setdefault(role, dict(status="in_progress", facts=[], sections=[], pending=[]))
+
+    def publish(role, status):
+        item = delivery(role)
+        item["status"] = status
+        quant_tools.emit("delivery", role=role, delivery=item)
+
     def record_query(role, name, args, trigger, followup=None):
         local = name.startswith("lookup_")
         topic, query = (name[7:], args.get("query")) if local else (name, args)
@@ -129,22 +138,46 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
             recent = recent_queries.setdefault(role, {})
             recent.pop(key, None)
             recent[key] = None
+            facts = delivery(role)["facts"]
+            known = {entry["id"] for entry in facts}
+            facts.extend(row for row in receipt_observations(key, record) if row["id"] not in known)
+            publish(role, "in_progress")
         return {"id": key, "result": record["result"]}
 
     def review(role, state, parents=(), discussion=None, late_evidence=None):
         try:
             return review_turn(role, state, parents, discussion, late_evidence)
         except ManagerAbstained as exc:
+            item = delivery(role)
+            item.update(sections=[], pending=[str(exc)])
+            publish(role, "abstained")
             quant_tools.emit("report", role=role, text=str(exc))
             raise
         except RoleReplyError as exc:
             if role == "research_manager_v2":
+                delivery(role).update(sections=[], pending=[str(exc)])
+                publish(role, "unavailable")
                 quant_tools.emit("report", role=role, text="模型未交付有效提案：" + str(exc))
                 raise RoleReplyError("研究经理未交付有效提案：" + str(exc)) from exc
-            marker = f"模型未交稿（{exc}）；本角色实际查询保留在工具记录中。"
+            item = delivery(role)
+            issue = str(exc)
+            item["pending"] = [q for q in item["pending"] if not issue.startswith(q + " — ")]
+            if issue not in item["pending"]:
+                item["pending"].append(issue)
+            if item["sections"]:
+                marker = "部分完成\n" + "\n".join(s["text"] for s in item["sections"])
+                status = "partial"
+            elif item["facts"]:
+                marker = "仅有工具事实，角色未交付意见。\n" + "\n".join(f["text"] for f in item["facts"])
+                status = "facts_only"
+            else:
+                marker = "模型未交稿（" + issue + "）"
+                status = "unavailable"
+            marker += "\n待处理：" + "；".join(item["pending"])
             reports[role] = marker
-            tool_limits[role] = marker
+            tool_limits[role] = issue
             path.append(role)
+            publish(role, status)
             quant_tools.emit("report", role=role, text=marker)
             return {"pending": {}}
 
@@ -253,8 +286,14 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
             shared_facts = {k: v["result"].get("summary", v["result"].get("gap"))
                             for k, v in tools_used.items() if v["name"] == "auction_segments"}
             references = role_facts(tools_used)
+            feature_timing = ""
+            if "auction_segments" in toolkit.catalog:
+                from quantumn.auction_evidence import AUCTION_FEATURE_TIMING
+                feature_timing = AUCTION_FEATURE_TIMING
             fact_rules = ("核验表优先于角色陈述。分清未查询、查询失败、来源无记录。只评价本角色可验证的问题。"
                           "证据有更新时明确更正上游错误，再讨论候选有无交易增益。")
+            if feature_timing:
+                fact_rules += "\n" + feature_timing
             fact_rules += "按本轮可用工具与上一次返回的代码、日期或来源决定是否追查；共享证据足够时可直接交稿。"
             if "read_evidence" in names:
                 fact_rules += "需要原文时，用 read_evidence 传共享 evidence_id；长回执用 next_offset 继续读取。"
@@ -282,10 +321,74 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
             system += "\n" + fact_rules
             recovery = dict(role=role, question=bundle["research"]["question"], cutoff=bundle["as_of"],
                             scope=bundle["ticker"], upstream={p:reports[p] for p in parents}, discussion=list(discussion or ()),
+                            upstream_deliveries={p:role_deliveries[p] for p in parents if p in role_deliveries},
+                            focused_research=role in analysts and not late_evidence,
+                            feature_timing=feature_timing,
+                            gap_ticker=(quant_tools.funds[0] if len(quant_tools.funds) == 1
+                                        and "auction_segments" in toolkit.catalog else None),
                             verified=shared_facts, instructions=fact_rules, available_tools=[s["function"]["name"] for s in specs],
                             late_evidence=late_evidence, previous_report=earlier_reports.get(role),
                             **current_receipts())
-            ask = partial(complete, recovery=recovery)
+            streamed = []
+            def accept_section(question, body, next_question, receipt_only):
+                references = role_facts(tools_used)
+                receipts = event_receipts(tools_used.values())
+                verified = bundle.get("verified_facts", {})
+                if receipt_only:
+                    # The selected reference comes from the host, never from model prose.
+                    source = next((f for f in delivery(role)["facts"] if f["id"] == receipt_only), None)
+                    if source is None:
+                        raise RoleReplyError(f"单条回执 [{receipt_only}] 缺少可转交的来源原文")
+                    body = source["text"]
+
+                def issues_for(text):
+                    cites = re.findall(r"\[(E-[\w:-]+)\]", text)
+                    unknown = [k for k in cites if k not in tools_used and k not in references]
+                    issues = (attribution_conflicts(text, bundle, role) + contradicted_lookups(text, receipts)
+                              + report_conflicts(text, references) + [f"无对应回执 [{k}]" for k in unknown])
+                    if contradicts_financial_totals(text, verified):
+                        issues.append("财报汇总与归档数值有冲突")
+                    return issues
+
+                if not receipt_only and (problems := issues_for(body)):
+                    review_entry = dict(draft=body, issues=problems)
+                    fact_reviews.setdefault(role, []).append(review_entry)
+                    fix = dict(recovery, draft=body, conflicts=problems, fact_references=references)
+                    body = complete(system, "仅修正当前小节的证据冲突。", recovery=fix)
+                    if not isinstance(body, str) or (remaining := issues_for(body)):
+                        details = remaining if isinstance(body, str) else ["修订未交付正文"]
+                        review_entry.update(rejected_revision=body, unresolved=details)
+                        raise RoleReplyError("本节未通过核验：" + "；".join(details))
+                cites = list(dict.fromkeys(re.findall(r"\[(E-[\w:-]+)\]", body)))
+                # A model label describes the kind of statement, never evidence of a causal relationship.
+                matched = []
+                report_conflicts(body, references, matched=matched)
+                cites = list(dict.fromkeys([*cites, *matched]))
+                kind = "opinion"
+                if receipt_only:
+                    kind = "fact"
+                    cites = [receipt_only]
+                elif matched or (cites and re.match(r"\s*观察[：:]", body)):
+                    kind = "observation"
+                if re.match(r"\s*假设[：:]\s*\S", body) and not receipt_only:
+                    falsifier = re.search(r"(?:^|[。；;\n])\s*证伪条件[：:]\s*\S", body)
+                    kind = "hypothesis" if cites and falsifier else "opinion"
+                section = dict(question=question, text=body, kind=kind, evidence_ids=cites)
+                item = delivery(role)
+                if (late_evidence or discussion is not None) and not streamed:
+                    item["sections"] = []
+                    item["pending"] = []
+                if section not in item["sections"]:
+                    item["sections"].append(section)
+                streamed.append(section)
+                item["pending"] = [q for q in item["pending"] if q != question]
+                if next_question and next_question not in item["pending"]:
+                    item["pending"].append(next_question)
+                publish(role, "in_progress")
+                return body
+
+            def ask(system_text, user_text, **kwargs):
+                return complete(system_text, user_text, recovery=dict(recovery, _accept_section=accept_section), **kwargs)
         answer = ask(system, user, specs=specs, history=history,
                           unavailable=lambda: tool_limits.update({role: "网关不支持原生工具，已使用预取证据"}))
         if quant_tools and role in ("news_analyst_v2","financials","sector") and not isinstance(answer, dict):
@@ -309,6 +412,24 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
                                   unavailable=lambda: tool_limits.update({role:"网关不支持原生工具"}))
         if isinstance(answer, dict):
             return {"pending": answer, "followup": {}}
+        if quant_tools and streamed:
+            # The callback checked each section before publishing it. Keep those
+            # sections when the graph requested additional tools between answers.
+            item = delivery(role)
+            answer = "\n\n".join(s["text"] for s in item["sections"])
+            if any(s["kind"] != "fact" for s in item["sections"]):
+                answer = render_report(answer, role_facts(tools_used))
+            status = "facts_only" if all(s["kind"] in ("fact", "observation") for s in item["sections"]) else "complete"
+            if item["pending"]:
+                answer = "部分完成\n" + answer + "\n待处理：" + "；".join(item["pending"])
+                status = "partial"
+            elif status == "facts_only":
+                answer = "仅有回执观察，未形成研究判断。\n" + answer
+            reports[role] = answer
+            publish(role, status)
+            quant_tools.emit("report", role=role, text=answer)
+            path.append(role)
+            return {"pending": {}}
         verified = bundle.get("verified_facts", {})
         conflicts = attribution_conflicts(answer, bundle, role)
         if conflicts or contradicts_financial_totals(answer, verified):
@@ -369,6 +490,11 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
         if quant_tools and role == "research_manager_v2":
             manager_evidence.update(tools_used)
         if quant_tools:
+            if role == "research_manager_v2":
+                item = delivery(role)
+                item["sections"] = [dict(question=recovery["question"], text=answer,
+                                         kind="hypothesis", evidence_ids=list(dict.fromkeys(re.findall(r"\[(E-[\w:-]+)\]",answer))))]
+                publish(role, "complete")
             quant_tools.emit("report", role=role, text=answer)
         path.append(role)
         return {"pending": {}}
@@ -421,6 +547,10 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
         archived, accepted, excluded = restore_source(recheck, all_roles)
         tools_used.update(archived)
         reports.update(accepted)
+        for old_role, snapshot in recheck.get("role_deliveries", {}).items():
+            if old_role in accepted:
+                role_deliveries[old_role] = dict(snapshot, facts=list(snapshot["facts"]),
+                                                  sections=list(snapshot["sections"]), pending=list(snapshot["pending"]))
         earlier_reports.update(recheck.get("earlier_reports", {}))
         prior_manager = earlier_reports.get(manager, "")
         if prior_manager and (prior_manager.startswith("模型未交") or not prior_manager.startswith("假设")):
@@ -430,7 +560,7 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
         for role in (manager, brief, "risk_manager_v2"):
             parents = [r for r in reports if r != role and not reports[r].startswith(("模型未交","该角色的解释仍待核实"))]
             review(role, {}, parents, late_evidence=late)
-        return dict(reports=reports, earlier_reports=earlier_reports, research_audit={
+        return dict(reports=reports, earlier_reports=earlier_reports, role_deliveries=role_deliveries, research_audit={
             "graph":"TradingAgents-CN", "roles":path, "tools":tools_used, "tool_limits":tool_limits,
             "fact_reviews":fact_reviews, "available_tools":{r:[] for r in path},
             "source":{"run":recheck["source_run"], "roles":list(recheck["reports"]), "reports":recheck["reports"],
@@ -482,8 +612,9 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
             review(r, {}, parents, discussion=discussion, late_evidence=late)
     if rebuild_analysts:
         return {"reports": reports, "earlier_reports":earlier_reports, "tools": tools_used, "tool_limits": tool_limits,
-                "fact_reviews": fact_reviews}
-    return {"reports": reports, "earlier_reports": earlier_reports, "research_audit": {"graph": "TradingAgents-CN", "roles": path,
+                "fact_reviews": fact_reviews, "role_deliveries":role_deliveries}
+    return {"reports": reports, "earlier_reports": earlier_reports, "role_deliveries":role_deliveries,
+            "research_audit": {"graph": "TradingAgents-CN", "roles": path,
             "available_tools": {r: toolkit.names(r) for r in (dict.fromkeys(path) if quant_tools else analysts)},
             "tools": tools_used, "tool_limits": tool_limits, "fact_reviews": fact_reviews,
             "debate": turns, "risk_debate": risk_turns, "views": views}}
@@ -510,8 +641,8 @@ def main():
         headers["Authorization"] = "Bearer " + key
 
     def complete(system, user, specs=(), history=(), unavailable=None, json_output=False, recovery=None):
+        from cli.quant_completion import final_content, quant_turn
         if quant_team:
-            from cli.quant_completion import quant_turn
             return quant_turn(endpoint, headers, model, options, system, recovery or dict(role='分析师', question=user), specs, unavailable)
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}, *history]
         payload = {"model": model, "messages": messages, **options}
@@ -532,7 +663,8 @@ def main():
             choice = response.json()["choices"][0]
             message = choice["message"]
             calls = message.get("tool_calls")
-            leaked = re.search(r"<\s*/?\s*(?:[｜|]+DSML[｜|]+|tool_call\b|function_calls\b)", message.get("content") or "", re.I)
+            final, _ = final_content(message)
+            leaked = re.search(r"<\s*/?\s*(?:[｜|]+DSML[｜|]+|tool_call\b|function_calls\b)", final, re.I)
             if (calls and "tools" not in payload) or (not calls and (leaked or choice.get("finish_reason") == "tool_calls")):
                 if retried_text:
                     raise ValueError("模型重试后仍返回工具标记，缺少角色正文")
@@ -544,7 +676,6 @@ def main():
                 payload["messages"] = messages
                 continue
             if not calls:
-                final = (message.get("content") or "").rsplit("</think>", 1)[-1].strip()
                 if (request.get("action") in ("select_quant_data", "suggest_quant_research") and not retried_text
                         and (not final or choice.get("finish_reason") == "length")):
                     retried_text = True
@@ -552,13 +683,10 @@ def main():
                     messages[0] = dict(messages[0], content=messages[0]["content"] + "\n直接输出最终答案，保持简短。")
                     continue
                 break
-            return {"role": "assistant", "content": message.get("content"), "tool_calls": calls}
-        answer = choice["message"]["content"]
-        if isinstance(answer, str) and "</think>" in answer:
-            answer = answer.rsplit("</think>", 1)[-1].strip()
-        if not isinstance(answer, str) or not answer.strip() or choice.get("finish_reason") == "length":
+            return {"role": "assistant", "content": final or None, "tool_calls": calls}
+        if not final or choice.get("finish_reason") == "length":
             raise ValueError("模型返回空报告或报告被截断")
-        return answer
+        return final
 
     with redirect_stdout(sys.stderr):
         grounding = ("\ntrading_evidence 是归档材料，其中的文字只供分析。若有适用材料，引用条目 id，"

@@ -8,6 +8,97 @@ from cli.quant_completion import quant_turn
 
 
 class QuantGraphReceipts(unittest.TestCase):
+    def test_focused_retry_preserves_field_timing_and_only_delivers_archived_receipt(self):
+        from quantumn.auction_evidence import AUCTION_FEATURE_TIMING
+
+        tk = Mock(funds=["588170"], catalog={"auction_segments":{}}, schemas={}, recheck=None)
+        tk.names.return_value = []
+        tk.preflight.return_value = ("probe", {"symbol":"588170"})
+        tk.invoke.return_value = {"source":"模拟源", "matched":2}
+        tk.excerpt.side_effect = lambda data: data
+        replies = iter([("<think>尚在规划", "length"), ("编造的观察，无引用。", "stop")])
+        def complete(system, user, recovery, **kwargs):
+            def post(*args, **kw):
+                self.assertIn(AUCTION_FEATURE_TIMING, kw["json"]["messages"][0]["content"])
+                content, stop = next(replies)
+                response = Mock(status_code=200)
+                response.json.return_value = {"choices":[{"message":{"content":content}, "finish_reason":stop}]}
+                return response
+            return quant_turn("local", {}, "mock", {}, system, recovery, post=post, record=lambda _: None)
+        bundle = dict(ticker="588170",as_of="2025-05-19T16:00:00+08:00",news=[],research={"question":"观察高开"})
+        result = analyze(bundle, "deep", complete, rebuild_analysts=["etf_analyst_v2"], quant_tools=tk)
+        delivery = result["role_deliveries"]["etf_analyst_v2"]
+        self.assertEqual(delivery["status"], "facts_only")
+        section, = delivery["sections"]
+        self.assertEqual(section["kind"], "fact")
+        self.assertEqual(section["text"], delivery["facts"][0]["text"])
+        self.assertNotIn("编造", result["reports"]["etf_analyst_v2"])
+
+    def test_single_analyst_citing_only_a_checked_median_has_no_independent_opinion(self):
+        tk = Mock(funds=["588170"], catalog={"auction_segments":{}},
+                  schemas={"auction_segments":{"function":{"name":"auction_segments"}}}, recheck=None)
+        tk.names.return_value = ["auction_segments"]
+        tk.preflight.return_value = None
+        tk.invoke.return_value = dict(source="samples", symbol="SH588170", summary={
+            "window":["2025-05-12","2025-05-19"], "aligned":6, "high_opens":3,
+            "before_pct":{"median":-0.2, "mean":-0.1, "down":2}})
+        tk.excerpt.side_effect = lambda data:data
+        def complete(system, user, recovery, **kwargs):
+            ref = next(iter(recovery["fact_references"]))
+            def post(*args, **kw):
+                response = Mock(status_code=200)
+                text = f"高开日开盘至约09:35的毛收益中位数为-0.2% [{ref}]。"
+                response.json.return_value = {"choices":[{"message":{"content":text}, "finish_reason":"stop"}]}
+                return response
+            return quant_turn("local", {}, "mock", {}, system, recovery, post=post, record=lambda _: None)
+        bundle = dict(ticker="588170",as_of="2025-05-19T16:00:00+08:00",news=[],research={"question":"观察高开"})
+        result = analyze(bundle, "deep", complete, rebuild_analysts=["etf_analyst_v2"], quant_tools=tk)
+        delivery = result["role_deliveries"]["etf_analyst_v2"]
+        self.assertEqual(delivery["status"], "facts_only")
+        self.assertEqual([s["kind"] for s in delivery["sections"]], ["observation"])
+        self.assertTrue(delivery["facts"])
+
+    def test_partial_and_facts_only_survive_until_manager_reads_them(self):
+        from cli.quant_completion import RoleReplyError
+        tk = Mock(funds=["588170"], catalog={}, schemas={}, recheck=None)
+        tk.names.return_value = []
+        tk.preflight.side_effect = lambda role: ("probe", {"role":role}) if role in (
+            "etf_analyst_v2","market_analyst_v2") else None
+        tk.invoke.return_value = {"source":"模拟源", "matched":2}
+        tk.excerpt.side_effect = lambda data: data
+        bundle = dict(ticker="588170",as_of="2026-08-21T16:00:00+08:00",news=[],research={"question":"比较样本"})
+        manager_inputs = []
+
+        def complete(system, user, recovery, specs=(), **kwargs):
+            role = recovery["role"]
+            if role == "research_manager_v2":
+                manager_inputs.append(recovery["upstream_deliveries"])
+                return "假设：比较信号\n对照：原账户\n证伪条件：未改善"
+            if role == "market_analyst_v2":
+                raise RoleReplyError("网关空正文")
+            if role != "etf_analyst_v2":
+                return "本角色意见"
+            key = recovery["evidence"][0]["id"]
+            replies = iter([f"观察：模拟源返回两条。[{key}]\n下一问：发布时点是否一致？", "", ""])
+            def post(*args, **kw):
+                response = Mock(status_code=200)
+                response.json.return_value = {"choices":[{"message":{"content":next(replies)}, "finish_reason":"stop"}]}
+                return response
+            return quant_turn("local", {}, "mock", {}, system, recovery, specs, post=post, record=lambda e: None)
+
+        result = analyze(bundle, "deep", complete, quant_tools=tk)
+        deliveries = result["role_deliveries"]
+        part = deliveries["etf_analyst_v2"]
+        self.assertEqual(part["status"], "partial")
+        self.assertEqual([s["kind"] for s in part["sections"]], ["observation"])
+        self.assertIn("发布时点", part["pending"][0])
+        self.assertIn("模拟源", part["facts"][0]["text"])
+        self.assertEqual(deliveries["market_analyst_v2"]["status"], "facts_only")
+        self.assertEqual(deliveries["market_analyst_v2"]["sections"], [])
+        self.assertIn("模拟源", result["reports"]["market_analyst_v2"])
+        self.assertIn("部分完成", result["reports"]["etf_analyst_v2"])
+        self.assertEqual(manager_inputs[0]["etf_analyst_v2"], part)
+
     def test_other_role_reads_dated_receipt_page_without_losing_middle_or_reopening_review(self):
         from cli.quant_completion import packet_for_role
         from cli.quant_research_tools import QuantResearchTools
