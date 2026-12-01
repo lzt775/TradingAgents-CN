@@ -16,6 +16,14 @@ import runpy
 
 VIEW_ROLES = ("bull", "bear", "research_manager_v2", "trader_v2", "risk_manager_v2")
 
+# These nodes deliver input to an experiment. Their daily-report templates
+# instead require a user-facing brief or a final portfolio risk assessment.
+RD_ROLE_TASKS = {
+    "research_manager_v2": "你是研究经理。权衡多空双方最强的证据，选择可由 RD 检验的分歧，交付假设、对照和证伪条件。依据不足可说明原因并弃权。",
+    "trader_v2": "你是交易员。核对研究提案的信号可知时点、可成交时点、费用和对照账户约束，指出哪些操作差异可以在模拟器验证。仅讨论研究设计。",
+    "risk_manager_v2": "你是风险经理。综合激进、保守、中性三方意见，指出影响实验有效性的风险，以及需要回测后再评价的问题。按课题核对数据时点、样本与适用范围。",
+}
+
 
 def extract_view(text):
     markers = re.finditer(r'''(?i)(?:"etf_view"\s*:|\bETF_VIEW\b)[\s*_`：:]*(?:json\s*)?(\{)''', text)
@@ -47,6 +55,7 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
     from quantumn.data.etf_research_facts import contradicts_financial_totals
     from quantumn.data.etf_attribution import attribution_conflicts
     from quantumn.research_followups import contradicted_lookups, event_receipts, evidence_brief, evidence_link, next_lead
+    from quantumn.auction_role_facts import fact_text, render_report, report_conflicts, role_facts
 
     from app.services.system_prompt_seed_service import _build_system_prompt_templates
     platform_prompts = {t["agent_name"]: t["content"]["system_prompt"] for t in _build_system_prompt_templates()}
@@ -55,18 +64,22 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
     templates = {t["agent_name"]: t["content"] for t in _build_etf_prompt_templates()}
     reports = {}
     earlier_reports = {}
+    fact_reviews = {}
     manager_evidence = set()
     turns, tools_used, views = [], {}, {}
+    recent_queries = {}
     tool_limits = {}
     from tradingagents.research_graph import build_research_graph
     from cli.etf_graph_tools import ResearchTools
+    from cli.quant_completion import ManagerAbstained, RoleReplyError
     toolkit = quant_tools or ResearchTools(bundle)
+    recheck = getattr(quant_tools, "recheck", None)
     general = quant_tools is not None and not quant_tools.funds
     path = []
     routing = DebateRouting(debate_rounds, risk_rounds)
     deep_roles = {
         "index": "比较大盘与跟踪指数，缺宽基数据时标记归因限制。",
-        "sector": "检查板块和权重股分化，解释三只基金差异。",
+        "sector": "检查研究范围内的板块和权重股分化，比较可用的行业或指数对照。",
         "financials": "分析已披露持仓和公司财报，列明报告期、权重覆盖与披露滞后。",
         "sentiment": "评估可观测的情绪证据；标明样本偏差及缺口。",
         "bull": "提出有证据的乐观解释，给出反证与验证条件。",
@@ -102,7 +115,7 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
             tools_used[key] = dict(topic=topic, query=query, roles=[], uses=[], result=result, name=name,
                                    request={"tool":name, "arguments":args},
                                    origin="qutumn" if local or name in ("research_universe", "training_bars",
-                                       "auction_outcomes", "development_market", "archived_reports", "stock_news",
+                                       "auction_outcomes", "development_market", "archived_reports", "read_evidence", "stock_news",
                                        "stock_financials", "stock_disclosures") else "TradingAgents-CN",
                                    data_source=result.get("source") if isinstance(result, dict) else None,
                                    obtained_at=datetime.now().astimezone().isoformat())
@@ -112,9 +125,30 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
         use = {"role": role, "trigger": trigger}
         if use not in record["uses"]:
             record["uses"].append(use)
+        if quant_tools:
+            recent = recent_queries.setdefault(role, {})
+            recent.pop(key, None)
+            recent[key] = None
         return {"id": key, "result": record["result"]}
 
     def review(role, state, parents=(), discussion=None, late_evidence=None):
+        try:
+            return review_turn(role, state, parents, discussion, late_evidence)
+        except ManagerAbstained as exc:
+            quant_tools.emit("report", role=role, text=str(exc))
+            raise
+        except RoleReplyError as exc:
+            if role == "research_manager_v2":
+                quant_tools.emit("report", role=role, text="模型未交付有效提案：" + str(exc))
+                raise RoleReplyError("研究经理未交付有效提案：" + str(exc)) from exc
+            marker = f"模型未交稿（{exc}）；本角色实际查询保留在工具记录中。"
+            reports[role] = marker
+            tool_limits[role] = marker
+            path.append(role)
+            quant_tools.emit("report", role=role, text=marker)
+            return {"pending": {}}
+
+    def review_turn(role, state, parents=(), discussion=None, late_evidence=None):
         if quant_tools and not state.get("history") and not state.get("batches"):
             quant_tools.emit("role", role=role)
         if not state.get("history") and not state.get("batches") and late_evidence is None:
@@ -143,7 +177,9 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
                                       for k,v in tools_used.items()}, ensure_ascii=False)
         transcript = json.dumps(discussion or [], ensure_ascii=False)
 
-        if general:
+        if quant_tools and role in RD_ROLE_TASKS:
+            instructions = RD_ROLE_TASKS[role]
+        elif general:
             prompt_role = original_roles.get(role, role)
             instructions = platform_prompts.get(prompt_role) or deep_roles.get(role) or "分析当前标的的公开新闻及反证。"
             instructions = instructions.replace("{market_type}", "证券").replace("{market_name}", "证券市场")
@@ -159,11 +195,11 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
                 instructions = platform_prompts[original_roles[role]].format_map(terms) + "\n" + instructions
         if mode == "deep":
             instructions += "\n本次深度归因包含额外的分析和情景角色。综合上游实际提供的争议和反证。"
-        if role in ("news_analyst_v2", "market_analyst_v2", "research_manager_v2", "trader_v2"):
+        if not quant_tools and role in ("news_analyst_v2", "market_analyst_v2", "research_manager_v2", "trader_v2"):
             instructions += ("\n对窗口内实际提供的FOMC、CPI、产业政策逐类比较传导假设；引用北京时间、"
                              "首个可观察A股交易日和行情对照，并给出证据局限。")
         if discussion is not None:
-            instructions += "\n发言控制在500字内。引用具体数据和证据编号，回应上一方的主张、反证及失效条件。"
+            instructions += "\n结合已有发言回应具体主张、反证及失效条件；首次发言说明自己的依据。"
         if role in ("research_manager_v2", "risk_manager_v2"):
             instructions += "\n对每项争议列出证据、采纳/驳回/证据不足及理由。"
         if role in VIEW_ROLES and not quant_tools:
@@ -194,41 +230,61 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
         history = state.get("history", [])
         batch_limit = 6 if quant_tools else 3
         specs = [toolkit.schemas[name] for name in names] if late_evidence is None and state.get("batches", 0) < batch_limit else []
-        if names:
+        if names and not quant_tools:
             system += ("\n可按需要使用 TradingAgents-CN 原版工具及 ETF 补查工具；"
                        "先查标题再按 news_id 查明细，每次根据上次的结果决定是否追问。"
                        "event_day 填历史事件日，其余日期按工具定义填写。板块、情绪和原版工具失败均应记录证据缺口。")
         if quant_tools:
-            system += "\n以本轮研究课题为准。只写本角色对因子实验有用的结论，最多250个汉字，含证据及局限。"
+            system += "\n以本轮研究课题为准。说明本角色的判断、依据及其适用范围。"
             if late_evidence is not None:
                 system += "\n本次复核仅依据已归档的晚到证据；指出它是否改变原判断及理由。"
-            elif not specs:
+            elif names and not specs:
                 system += "\n工具批次已用完，基于已取得的结果直接交付结论。"
         ask = complete
         if quant_tools:
+            def current_receipts():
+                recent = recent_queries.get(role) or [k for k,v in tools_used.items() if role in v["roles"]]
+                return dict(fact_references=role_facts(tools_used), event_receipts=event_receipts(tools_used.values()),
+                            shared_queries={k:dict(request=v["request"], coverage=evidence_brief(v["result"]))
+                                            for k,v in tools_used.items()},
+                            evidence=[{"tool":tools_used[k]["name"], "id":k, "result":quant_tools.excerpt(tools_used[k]["result"])}
+                                      for k in list(recent)[-8:]])
+
             shared_facts = {k: v["result"].get("summary", v["result"].get("gap"))
                             for k, v in tools_used.items() if v["name"] == "auction_segments"}
+            references = role_facts(tools_used)
             fact_rules = ("核验表优先于角色陈述。分清未查询、查询失败、来源无记录。只评价本角色可验证的问题。"
                           "证据有更新时明确更正上游错误，再讨论候选有无交易增益。")
-            fact_rules += ("按上一次返回的代码、日期和来源决定下一步。分析历史事件先用 lookup_filing(query='',event_day=事件日)"
-                           "核对当时持仓；按权重和开盘分化选择相关个股，用相同 event_day 查公告或财报，"
-                           "用反例、行业或跟踪指数评估竞争解释。追不到原文时交代已尝试渠道与剩余缺口。")
+            fact_rules += "按本轮可用工具与上一次返回的代码、日期或来源决定是否追查；共享证据足够时可直接交稿。"
+            if "read_evidence" in names:
+                fact_rules += "需要原文时，用 read_evidence 传共享 evidence_id；长回执用 next_offset 继续读取。"
+            if quant_tools.funds and "lookup_filing" in names and role in ("news_analyst_v2", "financials", "sector"):
+                fact_rules += ("分析持仓事件时用 lookup_filing(query='',event_day=事件日) 核对当时持仓；"
+                               "按相关性选择个股，用同一事件日核对公告或财报。")
             if role == "news_analyst_v2":
-                fact_rules += ("分别交代媒体、基金和持仓公告、宏观事件的覆盖。按标题判断与课题是否相关；"
+                if {"get_stock_news_headlines_unified", "get_stock_news_details_unified"}.issubset(names):
+                    fact_rules += "从标题和来源选与课题有关的 news_id，再用 get_stock_news_details_unified 展开明细核对。"
+                fact_rules += ("按课题核对媒体、公司公告和宏观发布，区分首次公开与重复报道；"
                                "公告只有日期时，不能假定当日竞价前已经公开。事件缺口只影响事件归因。")
             if shared_facts:
                 fact_rules += ("特征 close 是昨收；今日开盘至09:35的收益、成交参考价和收盘只用于事后核验，禁止推荐为竞价特征。"
                                "行情角色引用核验表的匹配反例解释两段收益；不能根据毛收益中位数断言减仓划算。扣费和底仓由回测核算。"
                                "宏观工具无一致预期时不得断言超预期或无意外；单日涨跌不能证伪因果传导。")
+            if recheck:
+                fact_rules += ("本次是基于同轮归档回执的复核，训练期全体高开日的统计只代表总体。"
+                               "不得把全体统计分配给阈值任一侧。候选分组尚未检验时一律写成预测或证伪条件。"
+                               "经理只需提出可实现假设、对照与证伪条件，无须抄录任何历史收益数值。")
+            if references:
+                fact_rules += ("引用分段统计可写明时段、统计指标和单位，或使用方括号证据编号；事件命中使用相应引用，例如 "
+                               + "[" + next(iter(references)) + "]。程序按工具记录展示原数值和事件标题。"
+                               "正文只解释其意义及待验证条件。本轮提案阶段没有候选预测AUC或实盘/回测扣费账本。")
+                user += "\n可引用的已核验事实\n" + json.dumps(references, ensure_ascii=False)
             system += "\n" + fact_rules
             recovery = dict(role=role, question=bundle["research"]["question"], cutoff=bundle["as_of"],
-                            scope=bundle["ticker"], upstream={p:reports[p][:400] for p in parents},
+                            scope=bundle["ticker"], upstream={p:reports[p] for p in parents}, discussion=list(discussion or ()),
                             verified=shared_facts, instructions=fact_rules, available_tools=[s["function"]["name"] for s in specs],
                             late_evidence=late_evidence, previous_report=earlier_reports.get(role),
-                            event_receipts=event_receipts(tools_used.values()),
-                            shared_queries={k:dict(request=v["request"], coverage=evidence_brief(v["result"])) for k,v in tools_used.items()},
-                            evidence=[{"tool":v["name"], "id":k, "result":quant_tools.excerpt(v["result"])}
-                                      for k,v in tools_used.items() if role in v["roles"]][-8:])
+                            **current_receipts())
             ask = partial(complete, recovery=recovery)
         answer = ask(system, user, specs=specs, history=history,
                           unavailable=lambda: tool_limits.update({role: "网关不支持原生工具，已使用预取证据"}))
@@ -248,28 +304,24 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
             while isinstance(answer, dict):
                 history = run_tools(role, {"history":history, "pending":answer})["history"]
                 batches += 1
+                recovery.update(current_receipts())
                 answer = ask(system, user, specs=specs if batches < batch_limit else (), history=history,
                                   unavailable=lambda: tool_limits.update({role:"网关不支持原生工具"}))
         if isinstance(answer, dict):
             return {"pending": answer, "followup": {}}
-        if quant_tools:
-            receipts = event_receipts(tools_used.values())
-            issues = contradicted_lookups(answer, receipts)
-            if issues:
-                earlier_reports.setdefault(role, answer)
-                fix = dict(recovery, draft=answer, event_receipts=receipts, conflicts=issues)
-                answer = complete(system, "依据逐日查询记录纠正原回答。区分查到公告和公告足以解释行情。仅有日期的公告，"
-                                  "发布日之后的交易日可以参考。保留其余证据局限。\n" + json.dumps(fix,ensure_ascii=False),
-                                  recovery=fix)
-                if contradicted_lookups(answer, receipts):
-                    answer = "该角色的归因仍待核实。程序核对到以下已执行的查询：" + "。".join(issues)
-                    tool_limits[role] = "角色复核仍与工具记录冲突，保留原稿并展示实际查询"
         verified = bundle.get("verified_facts", {})
         conflicts = attribution_conflicts(answer, bundle, role)
         if conflicts or contradicts_financial_totals(answer, verified):
             totals = json.dumps(verified.get("financial_groups", {}), ensure_ascii=False)
-            answer = complete(system, user + "\n按以下已核验事实纠正矛盾并返回完整报告：\n"
-                              + totals + "\n" + "\n".join(conflicts) + "\n原回答：\n" + answer)
+            correction = user + "\n按以下已核验事实纠正矛盾并返回完整报告：\n" + totals + "\n" + "\n".join(conflicts) + "\n原回答：\n" + answer
+            if quant_tools:
+                issues = list(conflicts)
+                if verified.get("financial_groups"):
+                    issues.append("财报核验汇总：" + totals)
+                fix = dict(recovery, draft=answer, conflicts=issues)
+                answer = complete(system, correction, recovery=fix)
+            else:
+                answer = complete(system, correction)
         if role in VIEW_ROLES and not quant_tools:
             try:
                 view = extract_view(answer)
@@ -281,6 +333,38 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
             raise ValueError(f"{role} 正文中的财报汇总仍与归档数据不符")
         if issues := attribution_conflicts(answer, bundle, role):
             raise ValueError(f"{role} 归因事实冲突：" + "；".join(issues))
+        if quant_tools:
+            # Manager/trader/risk roles can gather more receipts inside this call.
+            references = role_facts(tools_used)
+            receipts = event_receipts(tools_used.values())
+            matched = []
+            def check(draft):
+                matched.clear()
+                return contradicted_lookups(draft, receipts) + report_conflicts(draft, references, matched=matched)
+            if issues := check(answer):
+                earlier_reports.setdefault(role, answer)
+                entry = {"draft": answer, "issues": issues}
+                fact_reviews.setdefault(role, []).append(entry)
+                fix = dict(recovery, draft=answer, event_receipts=receipts, conflicts=issues,
+                           fact_references=references)
+                answer = complete(system, "请纠正所列冲突。分段统计写明时段、单位和口径；亦可使用证据编号。保留本角色可验证的分析。\n" +
+                                  json.dumps(fix, ensure_ascii=False), recovery=fix)
+                if remaining := check(answer):
+                    entry.update(rejected_revision=answer, unresolved=remaining)
+                    if role == "research_manager_v2":
+                        if trace := os.environ.get("LOG_TRACE_PATH"):
+                            folder = Path(trace)
+                            folder.mkdir(parents=True, exist_ok=True)
+                            with (folder / "trading_fact_reviews.jsonl").open("a", encoding="utf8") as stream:
+                                stream.write(json.dumps(dict(role=role, **entry), ensure_ascii=False) + "\n")
+                        raise RoleReplyError("提案复核后仍与证据冲突")
+                    cited = [fact_text(k, v) for k, v in references.items() if any(k in s for s in remaining)]
+                    answer = "该角色的解释仍待核实。" + "\n".join(cited or remaining)
+                    tool_limits[role] = "复核仍有冲突，保留原稿，以查询记录代替未验证结论"
+                else:
+                    answer = render_report(answer, references, matched=matched)
+            else:
+                answer = render_report(answer, references, matched=matched)
         reports[role] = answer
         if quant_tools and role == "research_manager_v2":
             manager_evidence.update(tools_used)
@@ -327,6 +411,30 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
     manager, brief = "research_manager_v2", "trader_v2"
     debate_roles = {"Bull Researcher": "bull", "Bear Researcher": "bear"}
     risk_roles = {"Risky Analyst": "risky", "Safe Analyst": "safe_analyst_v2", "Neutral Analyst": "neutral"}
+    if quant_tools:
+        expected = research + [manager, brief, *(risk_roles.values() if deep else risks), "risk_manager_v2"]
+        quant_tools.emit("roster", roles=analysts if rebuild_analysts else expected)
+
+    if recheck:
+        from cli.quant_recheck import restore_source
+        all_roles = research + [manager, brief, *risks, "risk_manager_v2"]
+        archived, accepted, excluded = restore_source(recheck, all_roles)
+        tools_used.update(archived)
+        reports.update(accepted)
+        earlier_reports.update(recheck.get("earlier_reports", {}))
+        prior_manager = earlier_reports.get(manager, "")
+        if prior_manager and (prior_manager.startswith("模型未交") or not prior_manager.startswith("假设")):
+            earlier_reports.pop(manager, None)
+        late = {k:{"tool":v["name"], "request":v["request"], "coverage":evidence_brief(v["result"])}
+                for k,v in archived.items()}
+        for role in (manager, brief, "risk_manager_v2"):
+            parents = [r for r in reports if r != role and not reports[r].startswith(("模型未交","该角色的解释仍待核实"))]
+            review(role, {}, parents, late_evidence=late)
+        return dict(reports=reports, earlier_reports=earlier_reports, research_audit={
+            "graph":"TradingAgents-CN", "roles":path, "tools":tools_used, "tool_limits":tool_limits,
+            "fact_reviews":fact_reviews, "available_tools":{r:[] for r in path},
+            "source":{"run":recheck["source_run"], "roles":list(recheck["reports"]), "reports":recheck["reports"],
+                      "earlier_reports":recheck.get("earlier_reports",{}), "excluded":excluded}})
 
     def speech(role, speaker, risk, state):
         log, group, label = (risk_turns, [manager, brief], "risk_debate_state") if risk else (
@@ -359,21 +467,26 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
         str, {r: partial(next_node, r) for r in analysts}, team, routing,
         debate=deep, analysts_only=bool(rebuild_analysts))
     graph.invoke({"history": [], "batches": 0}, {"recursion_limit": 16 * len(analysts) + 2 * debate_rounds + 3 * risk_rounds + 15})
-    if quant_tools and deep and not rebuild_analysts and tools_used.keys() - manager_evidence:
+    new_evidence = {k for k,v in tools_used.items() if k not in manager_evidence and v["name"] != "read_evidence"}
+    if quant_tools and deep and not rebuild_analysts and new_evidence:
         # Late queries by the trader or risk team must reach the proposal sent to RD.
         revision_roles = [manager, brief, "risk_manager_v2"]
-        earlier_reports.update({r: reports[r] for r in revision_roles})
+        before_revision = {r: reports[r] for r in revision_roles}
+        for r, previous in before_revision.items():
+            earlier_reports.setdefault(r, previous)
         late = {k: {"name":v["name"], "result":quant_tools.excerpt(v["result"])}
-                for k,v in tools_used.items() if k not in manager_evidence}
+                for k,v in tools_used.items() if k in new_evidence}
         for r in revision_roles:
             parents = [p for p in reports if p != r]
-            review(r, {}, parents, [{"role":r, "text":"复核晚到的工具返回，纠正与事实不符的意见。原意见：" + earlier_reports[r]}],
-                   late_evidence=late)
+            discussion = {manager: turns, "risk_manager_v2": risk_turns}.get(r)
+            review(r, {}, parents, discussion=discussion, late_evidence=late)
     if rebuild_analysts:
-        return {"reports": reports, "earlier_reports":earlier_reports, "tools": tools_used, "tool_limits": tool_limits}
+        return {"reports": reports, "earlier_reports":earlier_reports, "tools": tools_used, "tool_limits": tool_limits,
+                "fact_reviews": fact_reviews}
     return {"reports": reports, "earlier_reports": earlier_reports, "research_audit": {"graph": "TradingAgents-CN", "roles": path,
             "available_tools": {r: toolkit.names(r) for r in (dict.fromkeys(path) if quant_tools else analysts)},
-            "tools": tools_used, "tool_limits": tool_limits, "debate": turns, "risk_debate": risk_turns, "views": views}}
+            "tools": tools_used, "tool_limits": tool_limits, "fact_reviews": fact_reviews,
+            "debate": turns, "risk_debate": risk_turns, "views": views}}
 
 
 def main():
@@ -397,41 +510,18 @@ def main():
         headers["Authorization"] = "Bearer " + key
 
     def complete(system, user, specs=(), history=(), unavailable=None, json_output=False, recovery=None):
+        if quant_team:
+            from cli.quant_completion import quant_turn
+            return quant_turn(endpoint, headers, model, options, system, recovery or dict(role='分析师', question=user), specs, unavailable)
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}, *history]
         payload = {"model": model, "messages": messages, **options}
         if json_output:
             payload["response_format"] = {"type": "json_object"}
         if specs:
             payload["tools"] = specs
-        def final_report_request():
-            packet = dict(recovery or {"task":user[:1400]})
-            packet["recent_queries"] = [m["content"][:650] for m in history if m["role"] == "tool"][-4:]
-            payload.pop("tools", None)
-            payload["response_format"] = {"type":"json_object"}
-            assignment = {"research_manager_v2":"给出可检验假设、对照和证伪条件。",
-                          "risk_manager_v2":"总结各方争议、风险及证伪条件。"}.get(packet.get("role"), "")
-            payload["messages"] = [
-                {"role":"system","content":"你是联合研究团队的 " + packet.get("role","分析师") +
-                 '。根据所给课题、证据和上游意见履行本角色职责，只交付 JSON 对象 {"report":"本角色结论，限200字"}。'
-                 '缺少证据时说明，准确区分本角色和上游已交付的意见。' + assignment},
-                {"role":"user","content":json.dumps(packet, ensure_ascii=False)}]
-        if recovery and history and not specs:
-            final_report_request()
         retried_text = False
-        retried_network = False
-        plain_report = False
         while True:
-            try:
-                response = requests.post(endpoint, headers=headers, json=payload,
-                                         timeout=(10, 360 if quant_team else 180), allow_redirects=False)
-            except (requests.Timeout, requests.ConnectionError):
-                if not quant_team or retried_network:
-                    raise
-                retried_network = True
-                continue
-            if quant_team and not retried_network and response.status_code in (502, 503, 504):
-                retried_network = True
-                continue
+            response = requests.post(endpoint, headers=headers, json=payload, timeout=(10, 180), allow_redirects=False)
             if response.status_code in (400, 422) and "tools" in payload:
                 reason = response.text.lower()
                 if "tool" in reason and any(term in reason for term in ("unsupported", "not support", "not allowed", "不支持")):
@@ -455,26 +545,6 @@ def main():
                 continue
             if not calls:
                 final = (message.get("content") or "").rsplit("</think>", 1)[-1].strip()
-                if quant_team and (not final or choice.get("finish_reason") == "length") and not payload.get("response_format") and not plain_report:
-                    # Compatible gateways occasionally exhaust their budget on tools/reasoning.
-                    # Ask the same role for just its report, with its dated evidence, in a fresh call.
-                    final_report_request()
-                    continue
-                if quant_team and payload.get("response_format"):
-                    try:
-                        parsed = json.loads(final.strip().removeprefix("```json").removesuffix("```").strip())
-                    except ValueError:
-                        parsed = None
-                    if (choice.get("finish_reason") != "length" and isinstance(parsed, dict)
-                            and isinstance(parsed.get("report"), str) and parsed["report"].strip()):
-                        return parsed["report"].strip()
-                    # Some gateways return a structured object using the role's own
-                    # schema. Request plain prose rather than treating metadata as a report.
-                    plain_report = True
-                    payload.pop("response_format")
-                    payload["messages"][0]["content"] = ("你是 " + (recovery or {}).get("role","研究员") +
-                        "。不要调用工具。直接用一小段中文写出该角色根据现有证据得出的结论和局限。")
-                    continue
                 if (request.get("action") in ("select_quant_data", "suggest_quant_research") and not retried_text
                         and (not final or choice.get("finish_reason") == "length")):
                     retried_text = True
@@ -496,14 +566,18 @@ def main():
                      "若没有可用报告，明确说明只依据给定行情。不得将一只 ETF 的材料当作其他标的的事实。")
         if quant_team:
             from cli.quant_research_tools import QuantResearchTools
+            from cli.quant_completion import ManagerAbstained, RoleReplyError
             toolkit = QuantResearchTools(request, output)
+            toolkit.recheck = request.pop("trading_recheck", None)
             bundle = dict(ticker=request.get("ticker") or request["market"], as_of=request["cutoff"],
                           news=[], research={k:v for k,v in request.items() if k != "tools"})
             try:
                 result = analyze(bundle, "deep", complete, quant_tools=toolkit)
             except Exception as exc:
                 reason = type(exc).__name__
-                if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                if isinstance(exc, (RoleReplyError, ManagerAbstained)):
+                    reason = str(exc)
+                elif isinstance(exc, requests.HTTPError) and exc.response is not None:
                     reason = f"模型网关 HTTP {exc.response.status_code}"
                 elif isinstance(exc, requests.Timeout):
                     reason = "模型网关响应超时"
