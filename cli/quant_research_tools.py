@@ -1,6 +1,7 @@
 """Role-scoped native tool calls backed by the host experiment's dated catalogue."""
 import json
 import sys
+from datetime import date
 from hashlib import sha256
 
 from cli.etf_graph_tools import ResearchTools, ROLE_TOOLS
@@ -12,6 +13,7 @@ class QuantResearchTools:
         self.catalog = brief["tools"]
         self.funds = brief.get("funds", [])
         self.day = brief["cutoff"][:10]
+        self.train = brief.get("train") or []
         self.schemas = {}
         for name, spec in self.catalog.items():
             spec = spec if isinstance(spec, dict) else {"description": spec}
@@ -38,7 +40,7 @@ class QuantResearchTools:
         names = [*ROLE_TOOLS.get(role, ()), *common]
         if role in ("news_analyst_v2", "sector", "market_analyst_v2") and self.funds:
             names.append("lookup_filing")
-        if role == "sector":
+        if role in ("sector", "index"):
             names.append("get_research_feed")
         if role in ("market_analyst_v2", "index"):
             names.append("auction_outcomes")
@@ -47,17 +49,27 @@ class QuantResearchTools:
         return [name for name in dict.fromkeys(names) if name in self.schemas]
 
     def preflight(self, role):
+        if not self.funds and "research_universe" in self.catalog and role in (
+                "market_analyst_v2", "fundamentals_analyst_v2", "news_analyst_v2", "sector", "index", "sentiment"):
+            return "research_universe", {}
         if len(self.funds) == 1:
             if role == "financials" and "lookup_filing" in self.catalog:
                 return "lookup_filing", {"query":"", "fund":self.funds[0]}
             query = ResearchTools.default_query(role, self.funds[0], self.day)
             if query and query[0] in self.catalog:
-                return query[0], dict(query[1], fund=self.funds[0])
+                name, args = query
+                params = dict(args, fund=self.funds[0])
+                props = self.schemas[name]["function"]["parameters"]["properties"]
+                if name in ("get_market_breadth", "get_index_data", "get_sector_daily_tool") and self.train and "lookback_days" in props:
+                    days = (date.fromisoformat(self.train[1]) - date.fromisoformat(self.train[0])).days + 1
+                    params["lookback_days"] = min(days, props["lookback_days"].get("maximum", 365))
+                return name, params
         if role == "market_analyst_v2" and "training_bars" in self.catalog:
             return "training_bars", {"fields":["close"]}
         if len(self.funds) == 1 and role in ("etf_analyst_v2", "news_analyst_v2"):
-            return ("lookup_market" if role == "etf_analyst_v2" else "lookup_news",
-                    {"query":"", "fund":self.funds[0]})
+            name = "lookup_market" if role == "etf_analyst_v2" else "lookup_news"
+            if name in self.catalog:
+                return name, {"query":"", "fund":self.funds[0]}
         if role == "index" and "research_universe" in self.catalog:
             return "research_universe", {}
         return None
@@ -67,6 +79,8 @@ class QuantResearchTools:
 
     @staticmethod
     def excerpt(value):
+        if isinstance(value, dict) and ("row_page" in value or "receipt_page" in value):
+            return value
         if isinstance(value, dict) and "summary" in value and "rows" in value:
             if len(value["rows"]) > 1:
                 return dict(source=value["source"], summary=value["summary"], detail="用 auction_segments(day) 查看指定日完整价格")

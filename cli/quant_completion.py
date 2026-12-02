@@ -108,13 +108,15 @@ def packet_for_role(context):
 
     size = 1000
     packet = {k: context[k] for k in ("role", "scope", "question", "cutoff") if context.get(k)}
-    for key in ("previous_report", "conflicts", "draft"):
+    if context.get("previous_report"):
+        packet["previous_report"] = clip(context["previous_report"], size)
+    for key in ("conflicts", "draft"):
         if context.get(key):
-            packet[key] = clip(context[key], size)
+            packet[key] = context[key]
     packet["upstream"] = {k:clip(v, size) for k,v in context.get("upstream", {}).items()}
     if context.get("upstream_deliveries"):
         packet["upstream_deliveries"] = {
-            role: dict(status=d["status"], pending=d["pending"][-2:],
+            role: dict(status=d["status"], pending=d["pending"][-2:], handoffs=d.get("handoffs", []),
                        sections=[{"kind":s["kind"], "text":clip(s["text"], 450),
                                   "evidence_ids":s["evidence_ids"]} for s in d["sections"][-3:]],
                        facts=d["facts"][:2])
@@ -126,33 +128,46 @@ def packet_for_role(context):
             dict(turn, text=clip(turn["text"], size)) for turn in discussion[-6:-1]
         ] + [discussion[-1]]
     packet["fact_references"] = context.get("fact_references", {})
+    if context.get("same_day_product_quotes"):
+        packet["same_day_product_quotes"] = context["same_day_product_quotes"]
+    # Marginal returns and paired counts answer different questions; keep the
+    # population summary available to debating roles that never fetched it themselves.
+    shared = context.get("shared_queries", {})
+    for key, stats in context.get("verified", {}).items():
+        request = shared.get(key, {}).get("request", {})
+        if isinstance(stats, dict) and not request.get("arguments", {}).get("day"):
+            packet.setdefault("auction_statistics", {})[key] = {k: stats[k] for k in (
+                "window", "aligned", "high_opens", "down_then_up_days", "before_pct", "after_pct",
+                "matched_examples", "example_basis", "basis") if k in stats}
     # Prioritise quantitative scopes and the dated release facts over long raw rows.
     room = 6500
     selected = []
-    shared = context.get("shared_queries", {})
-    if "read_evidence" in context.get("available_tools", ()):
-        index = {}
-        for key, entry in shared.items():
-            tool = entry["request"]["tool"]
-            if tool != "read_evidence":
-                index.setdefault(tool, []).append(key)
-        packet["receipt_ids_by_tool"] = index
+    index = {}
+    for key, entry in shared.items():
+        tool = entry["request"]["tool"]
+        if tool != "read_evidence":
+            index.setdefault(tool, []).append(key)
+    packet["receipt_ids_by_tool"] = index
     for entry in reversed(context.get("evidence", [])):
+        if room == 0 and entry["tool"] != "read_evidence":
+            continue
         key = entry["id"]
         summary = shared.get(key, {})
         result = entry.get("result", {})
         item = dict(id=key, request=summary.get("request", entry["tool"]), coverage=summary.get("coverage", {}),
                     result=result if entry["tool"] == "read_evidence" else clip(result, min(room, size)))
-        if len(dump(item)) <= room:
+        if entry["tool"] == "read_evidence" or len(dump(item)) <= room:
             selected.append(item)
-            room -= len(dump(item))
+            room = max(0, room - len(dump(item)))
     packet["recent_role_queries"] = selected
     for name in ("late_evidence", "event_receipts"):
         if context.get(name):
             packet[name] = clip(context[name], size)
+    # Every reader needs the original series names, date spans and field counts
+    # even after another role adds more receipts. A truncated JSON string loses them.
     packet["shared_query_index"] = [
-        dict(id=k, request=v["request"], coverage=clip(v["coverage"], 180))
-        for k,v in list(shared.items())[-12:]
+        dict(id=k, request=v["request"], coverage=v["coverage"])
+        for k,v in shared.items() if v["request"]["tool"] != "read_evidence"
     ]
     return packet
 
@@ -217,7 +232,8 @@ def split_next_question(reply):
         return reply, None
     marker = markers[0]
     tail = reply[marker.end():].strip()
-    if tail and not re.fullmatch(r"(?:（[^（）\n]{1,400}）|\([^()\n]{1,400}\))", tail):
+    if tail and not re.fullmatch(r"(?:（[^（）\n]{1,400}）|\([^()\n]{1,400}\)|"
+                                 r"(?:\*\*)?(?:交给|交接(?:给)?)\s*RD[：:](?:\*\*)?\s*[^\n]+)", tail, re.I):
         return reply, None
     question = marker.group(1).strip().removesuffix("**").rstrip()
     return "\n\n".join(filter(None, (reply[:marker.start()].rstrip(), tail))), question
@@ -227,20 +243,12 @@ def quant_turn(endpoint, headers, model, options, system, context, specs=(), una
                post=requests.post, record=log_call):
     role = context["role"]
     packet = packet_for_role(context)
-    if context.get("focused_research") and not context.get("conflicts") and not context.get("draft"):
-        # The full receipt index remains available to read_evidence. A writing turn
-        # only needs the observations currently being compared.
-        selected = packet["recent_role_queries"][:2]
-        selected_ids = {r["id"] for r in selected}
-        packet["recent_role_queries"] = selected
-        packet["shared_query_index"] = [r for r in packet["shared_query_index"] if r["id"] in selected_ids]
-        packet["fact_references"] = {k:v for k,v in packet["fact_references"].items()
-                                     if k.partition(":")[0] in selected_ids}
     evidence = json.dumps(packet, ensure_ascii=False, separators=(",", ":"))
     sectioned = role != "research_manager_v2" and not context.get("conflicts") and not context.get("draft")
     report_id = uuid4().hex
     trace = os.environ.get("LOG_TRACE_PATH")
-    questions = []
+    resume = context.get("_resume_section") or {}
+    questions = list(resume.get("questions", []))
     sections = []
     accept = context.get("_accept_section")
 
@@ -249,17 +257,22 @@ def quant_turn(endpoint, headers, model, options, system, context, specs=(), una
             path = Path(trace) / "role_drafts" / (report_id + ".jsonl")
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf8") as stream:
-                stream.write(json.dumps(dict(role=role, section=len(sections)+1,
+                stream.write(json.dumps(dict(role=role, section=number,
                     question=questions[-1] if questions else context.get("question"),
                     kind=kind, text=text), ensure_ascii=False) + "\n")
 
-    for number in range(1, 4):
+    for number in range(resume.get("number", 1), 4):
         focus = ""
+        if context.get("conflicts"):
+            focus = ("请修订 draft。逐项用证据纠正 conflicts 中的原句，以及依赖原句的结论和追问。"
+                     "比较日期与数值时按回执中的观测日配对；有 same_day_product_quotes 时可直接核对来源编号。"
+                     "保留原稿中有依据的内容与交接事项，按当前角色要求交付完整修订稿。")
         if sectioned:
             focus = ("从角色职责中自选一个最值得查证的小问题，本次只回答它。" if not questions else
-                     "本节只回答这个小问题：" + questions[-1] + "\n上一节结尾：" + sections[-1][-500:])
-            focus += (" 用几句话写结论和证据编号。若已有材料还能回答一个独立问题，"
-                      "可在最后单列“下一问：具体问题”；已足够就结束。" if number < 3 else
+                     "本节只回答这个小问题：" + questions[-1] + "\n上一节结尾：" +
+                     (sections[-1][-500:] if sections else resume.get("previous", "")))
+            focus += (" 用几句话写结论和证据编号。只有已有回执还能回答本角色职责内另一个具体问题，才单列“下一问：具体问题”。"
+                      "也可用本角色工具补查。分组收益、扣费或回测另起一行写“交给RD：具体检验”，本角色交稿。" if number < 3 else
                       " 用几句话写结论、证据编号和仍待查证之处，本节结束交稿。")
             if accept:
                 focus += (" 可从一条观察、一个待验证解释或一个可检验假设中选一种作答。"
@@ -273,12 +286,15 @@ def quant_turn(endpoint, headers, model, options, system, context, specs=(), una
 
         try:
             reply = _quant_reply(endpoint, headers, model, options, system, role, evidence,
-                                specs if number == 1 else (), unavailable, post, log_attempt, focus, save_part,
+                                specs if number == 1 or accept else (), unavailable, post, log_attempt, focus, save_part,
                                 context.get("gap_ticker"), context.get("feature_timing", ""))
         except RoleReplyError as exc:
             if questions:
                 raise RoleReplyError(questions[-1] + " — " + str(exc)) from exc
             raise
+        if sectioned and isinstance(reply, dict) and questions:
+            reply["_resume_section"] = dict(number=number, questions=questions,
+                                            previous=sections[-1][-500:] if sections else resume["previous"])
         if not sectioned or isinstance(reply, dict):
             return reply
         body, question = (reply, None) if receipt_only else split_next_question(reply)
@@ -286,7 +302,7 @@ def quant_turn(endpoint, headers, model, options, system, context, specs=(), una
             raise RoleReplyError("本节缺少正文")
         title = questions[-1] + "\n" if questions else ""
         if accept:
-            body = accept(questions[-1] if questions else context.get("question"), body, question, receipt_only)
+            body, question = accept(questions[-1] if questions else context.get("question"), body, question, receipt_only)
         save_part("section", body)
         sections.append(title + body)
         if not question:
@@ -342,7 +358,6 @@ def _quant_reply(endpoint, headers, model, options, system, role, evidence, spec
                      "\n\n材料结束。不要复述输入字段。\n" + task}]
         receipt_retry = None
         if (attempt > 1 and not draft and focus.startswith("从角色职责中自选")
-                and role in {"etf_analyst_v2", "market_analyst_v2", "news_analyst_v2", "financials", "sector", "index"}
                 and reason in {"输出被截断", "仅有推理，无最终正文", "空正文"}):
             receipt_retry = receipt_retry_messages(role, json.loads(evidence), feature_timing)
             if receipt_retry:

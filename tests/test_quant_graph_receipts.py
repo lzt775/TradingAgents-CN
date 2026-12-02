@@ -8,6 +8,59 @@ from cli.quant_completion import quant_turn
 
 
 class QuantGraphReceipts(unittest.TestCase):
+    def test_general_pool_graph_keeps_role_scopes_and_retains_evidence_on_rejected_review(self):
+        from cli.quant_research_tools import QuantResearchTools
+        from io import StringIO
+        from unittest.mock import patch
+        toolkit = QuantResearchTools(dict(tools={"research_universe": {}}, funds=[],
+                                           cutoff="2026-08-21T16:00:00+08:00"), StringIO())
+        bear_turns = []
+        def complete(system, user, recovery, specs=(), **kwargs):
+            role = recovery["role"]
+            def post(*args, **kw):
+                messages = kw["json"]["messages"]
+                for word in ("ETF", "竞价", "底仓", "机动仓"):
+                    self.assertNotIn(word, messages[0]["content"], role)
+                packet = json.loads(messages[1]["content"].split("\n", 1)[1].split("\n\n材料结束。")[0])
+                ref = packet["receipt_ids_by_tool"]["research_universe"][0]
+                if role == "bear":
+                    bear_turns.append(packet)
+                    if len(bear_turns) == 1:
+                        message = {"tool_calls":[{"id":"pool", "type":"function",
+                                                "function":{"name":"research_universe","arguments":"{}"}}]}
+                    else:
+                        message = {"content": "意见：候选缺少覆盖。[E-f00000]"}
+                elif role == "research_manager_v2":
+                    self.assertEqual(packet["upstream_deliveries"]["bear"]["status"], "unavailable")
+                    self.assertFalse(packet["upstream_deliveries"]["bear"]["sections"])
+                    self.assertNotIn("候选缺少覆盖", packet["upstream"]["bear"])
+                    self.assertTrue(all("候选缺少覆盖" not in turn["text"] for turn in packet["discussion"]))
+                    message = {"content": json.dumps(dict(decision="propose", hypothesis="检验股池波动因子",
+                                                         control="同日等权股池", falsifier="样本外无增益"))}
+                else:
+                    message = {"content": f"观察：已核对本期股票池范围。[{ref}]"}
+                response = Mock(status_code=200)
+                response.json.return_value = {"choices":[dict(message=message, finish_reason=(
+                    "tool_calls" if "tool_calls" in message else "stop"))]}
+                return response
+            return quant_turn("local", {}, "mock", {}, system, recovery, specs, post=post, record=lambda _: None)
+        bundle = dict(ticker="csi300", as_of="2026-08-21T16:00:00+08:00", news=[],
+                      research={"market":"csi300", "question":"研究股票池内波动率的横截面差异"})
+        with patch("sys.stdin", StringIO(json.dumps({"source":"样本名册","members":2,"matched":2})+"\n")):
+            result = analyze(bundle, "deep", complete, quant_tools=toolkit)
+        team = result["role_deliveries"]
+        self.assertIn("fundamentals_analyst_v2", team)
+        self.assertNotIn("etf_analyst_v2", team)
+        self.assertNotIn("financials", team)
+        self.assertEqual(team["bear"]["status"], "unavailable")
+        self.assertTrue(team["bear"]["facts"])
+        self.assertFalse(team["bear"]["sections"])
+        self.assertIn("无对应回执", team["bear"]["pending"][0])
+        self.assertEqual(result["research_audit"]["fact_reviews"]["bear"][0]["rejected_revision"],
+                         "意见：候选缺少覆盖。[E-f00000]")
+        self.assertTrue(all(d["status"] == "complete" for r, d in team.items() if r != "bear"))
+        self.assertEqual(result["research_audit"]["roles"][-1], "risk_manager_v2")
+
     def test_focused_retry_preserves_field_timing_and_only_delivers_archived_receipt(self):
         from quantumn.auction_evidence import AUCTION_FEATURE_TIMING
 
@@ -34,7 +87,7 @@ class QuantGraphReceipts(unittest.TestCase):
         self.assertEqual(section["text"], delivery["facts"][0]["text"])
         self.assertNotIn("编造", result["reports"]["etf_analyst_v2"])
 
-    def test_single_analyst_citing_only_a_checked_median_has_no_independent_opinion(self):
+    def test_analyst_can_complete_its_role_with_a_cited_observation(self):
         tk = Mock(funds=["588170"], catalog={"auction_segments":{}},
                   schemas={"auction_segments":{"function":{"name":"auction_segments"}}}, recheck=None)
         tk.names.return_value = ["auction_segments"]
@@ -54,7 +107,7 @@ class QuantGraphReceipts(unittest.TestCase):
         bundle = dict(ticker="588170",as_of="2025-05-19T16:00:00+08:00",news=[],research={"question":"观察高开"})
         result = analyze(bundle, "deep", complete, rebuild_analysts=["etf_analyst_v2"], quant_tools=tk)
         delivery = result["role_deliveries"]["etf_analyst_v2"]
-        self.assertEqual(delivery["status"], "facts_only")
+        self.assertEqual(delivery["status"], "complete")
         self.assertEqual([s["kind"] for s in delivery["sections"]], ["observation"])
         self.assertTrue(delivery["facts"])
 
@@ -98,6 +151,50 @@ class QuantGraphReceipts(unittest.TestCase):
         self.assertIn("模拟源", result["reports"]["market_analyst_v2"])
         self.assertIn("部分完成", result["reports"]["etf_analyst_v2"])
         self.assertEqual(manager_inputs[0]["etf_analyst_v2"], part)
+
+    def test_analyst_follows_up_with_a_row_query_and_hands_off_the_experiment(self):
+        from cli.quant_research_tools import QuantResearchTools
+        from io import StringIO
+        from unittest.mock import patch
+
+        date = "2025-04-18"
+        tk = QuantResearchTools(dict(tools={"get_etf_fundamentals": {}, "read_evidence": {}},
+                                     funds=["588170"], cutoff=date), StringIO())
+        page = {"row_page": [{"date": date, "close": 1.32, "source": "原始资料" * 2200}], "total_rows": 1}
+        packets = []
+        def complete(system, user, recovery, specs=(), **kw):
+            def post(*args, **kwargs):
+                payload = kwargs["json"]
+                prompt = payload["messages"][1]["content"]
+                packet = json.loads(prompt.split("\n", 1)[1].split("\n\n材料结束。")[0])
+                packets.append(packet)
+                source = packet["receipt_ids_by_tool"]["get_etf_fundamentals"][0]
+                if len(packets) == 1:
+                    reply = {"content": f"观察：已发现产品记录。[{source}]\n下一问：当天收盘价是多少？"}
+                elif len(packets) == 2:
+                    self.assertIn("当天收盘价是多少？", prompt)
+                    self.assertTrue(payload["tools"])
+                    reply = {"tool_calls": [{"id": "row", "type": "function", "function": {
+                        "name": "read_evidence", "arguments": json.dumps(dict(evidence_id=source, series="rows"))}}]}
+                else:
+                    self.assertIn("本节只回答这个小问题：当天收盘价是多少？", prompt)
+                    row = packet["recent_role_queries"][0]
+                    self.assertEqual(row["result"], page)
+                    reply = {"content": f"观察：归档收盘价为1.32元。[{row['id']}]\n交给RD：核验交易费用后的增益。"}
+                response = Mock(status_code=200)
+                response.json.return_value = {"choices": [{"message": reply,
+                    "finish_reason": "tool_calls" if "tool_calls" in reply else "stop"}]}
+                return response
+            return quant_turn("local", {}, "mock", {}, system, recovery, specs=specs, post=post, record=lambda _: None)
+        bundle = dict(ticker="588170", as_of=date+"T16:00:00+08:00", news=[], research={"question": "观察资料"})
+        with patch("sys.stdin", StringIO(json.dumps({"source": "产品资料"}) + "\n" + json.dumps(page) + "\n")):
+            result = analyze(bundle, "deep", complete, rebuild_analysts=["etf_analyst_v2"], quant_tools=tk)
+        delivery = result["role_deliveries"]["etf_analyst_v2"]
+        self.assertEqual([s["question"] for s in delivery["sections"]], ["观察资料", "当天收盘价是多少？"])
+        self.assertEqual(delivery["status"], "complete")
+        self.assertFalse(delivery["pending"])
+        self.assertEqual(delivery["handoffs"], [
+            dict(target="RD", text="核验交易费用后的增益。", evidence_ids=delivery["sections"][1]["evidence_ids"])])
 
     def test_other_role_reads_dated_receipt_page_without_losing_middle_or_reopening_review(self):
         from cli.quant_completion import packet_for_role
@@ -184,6 +281,7 @@ class QuantGraphReceipts(unittest.TestCase):
         call, = [c for c in tk.invoke.call_args_list if c.args[1] == details]
         self.assertEqual(call.args[2], dict(date_args, news_ids="hit"))
         self.assertEqual(call.kwargs["followup"]["parent"]["tool"], titles)
+        self.assertEqual(len(sent["news_analyst_v2"]), 1)
         self.assertIn("模拟公告原文", str(sent["news_analyst_v2"][-1]["recent_role_queries"]))
 
     def test_three_role_recheck_excludes_absent_opinions_and_never_calls_tools(self):

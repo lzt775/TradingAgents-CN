@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,36 @@ from cli.quant_completion import ManagerAbstained, RoleReplyError, quant_turn, r
 
 
 class QuantModelTurn(unittest.TestCase):
+    def test_cli_only_sends_configured_output_limit_including_on_retry(self):
+        from cli.local_etf_research import main
+        for setting in (None, "", "16384"):
+            with self.subTest(setting=setting):
+                env = {"ETF_LLM_BASE_URL": "https://example.invalid", "ETF_LLM_MODEL": "test"}
+                if setting is not None:
+                    env["ETF_LLM_MAX_TOKENS"] = setting
+                sent = []
+
+                def post(url, **kwargs):
+                    sent.append(dict(kwargs["json"]))
+                    response = Mock(status_code=200)
+                    choice = self.answer("", "length") if len(sent) == 1 else self.answer('{"queries":[]}')
+                    response.json.return_value = {"choices": [choice]}
+                    return response
+
+                data = b'{"action":"select_quant_data","experiment":{}}'
+                with (patch.dict(os.environ, env, clear=True),
+                      io.TextIOWrapper(io.BytesIO(data)) as stdin,
+                      io.TextIOWrapper(io.BytesIO()) as stdout,
+                      patch("sys.stdin", stdin), patch("sys.stdout", stdout),
+                      patch("requests.post", side_effect=post)):
+                    main()
+                self.assertEqual(len(sent), 2)
+                for payload in sent:
+                    if setting:
+                        self.assertEqual(payload["max_tokens"], int(setting))
+                    else:
+                        self.assertNotIn("max_tokens", payload)
+
     def setUp(self):
         self.logs = []
         self.requests = []
