@@ -247,7 +247,7 @@ def quant_turn(endpoint, headers, model, options, system, context, specs=(), una
     sectioned = role != "research_manager_v2" and not context.get("conflicts") and not context.get("draft")
     report_id = uuid4().hex
     trace = os.environ.get("LOG_TRACE_PATH")
-    resume = context.get("_resume_section") or {}
+    resume = dict(context.get("_resume_section") or {})
     questions = list(resume.get("questions", []))
     sections = []
     accept = context.get("_accept_section")
@@ -285,16 +285,22 @@ def quant_turn(endpoint, headers, model, options, system, context, specs=(), una
             record(dict(event, report_id=report_id, section=number))
 
         try:
+            section_tools = specs if number == 1 or accept else ()
+            if callable(context.get("_tools_left")) and not context["_tools_left"]():
+                section_tools = ()
             reply = _quant_reply(endpoint, headers, model, options, system, role, evidence,
-                                specs if number == 1 or accept else (), unavailable, post, log_attempt, focus, save_part,
-                                context.get("gap_ticker"), context.get("feature_timing", ""))
+                                section_tools, unavailable, post, log_attempt, focus, save_part,
+                                context.get("gap_ticker"), context.get("feature_timing", ""),
+                                resume.pop("fragment", ""))
         except RoleReplyError as exc:
             if questions:
                 raise RoleReplyError(questions[-1] + " — " + str(exc)) from exc
             raise
-        if sectioned and isinstance(reply, dict) and questions:
-            reply["_resume_section"] = dict(number=number, questions=questions,
-                                            previous=sections[-1][-500:] if sections else resume["previous"])
+        if isinstance(reply, dict):
+            fragment = reply.pop("_fragment", "")
+            if questions or fragment:
+                reply["_resume_section"] = dict(number=number, questions=questions, fragment=fragment,
+                                                previous=sections[-1][-500:] if sections else resume.get("previous", ""))
         if not sectioned or isinstance(reply, dict):
             return reply
         body, question = (reply, None) if receipt_only else split_next_question(reply)
@@ -315,14 +321,13 @@ def quant_turn(endpoint, headers, model, options, system, context, specs=(), una
 
 
 def _quant_reply(endpoint, headers, model, options, system, role, evidence, specs, unavailable,
-                 post, record, focus, save_part, gap_ticker, feature_timing):
+                 post, record, focus, save_part, gap_ticker, feature_timing, draft=""):
     manager = role == "research_manager_v2"
     reason = ""
-    draft = ""
+    tools = specs
     for attempt in (1, 2, 3):
         if attempt == 3 and (not draft or reason != "输出被截断"):
             break
-        tools = specs if attempt == 1 else ()
         system_text = system + (
             "\n按本角色职责用中文简明交稿，允许短句、列表和公式。证据不足时说明查询范围或缺口。")
         if manager:
@@ -340,9 +345,7 @@ def _quant_reply(endpoint, headers, model, options, system, role, evidence, spec
                             "正文只包含交付给读者的内容，省略解题计划和思考过程。")
         if attempt > 1:
             system_text += "\n上次未完成交稿的原因：" + reason + "。请依据已有材料完成本角色的交付。"
-            if draft:
-                system_text += "上一段草稿已保存。从末尾未写完处续写本节，只输出新增正文。"
-            elif reason == "输出被截断":
+            if not draft and reason == "输出被截断":
                 system_text += ("按 decision 模板直接作答，每个字段用一句话写清。" if manager else
                                 "先写一句结论，再引用最相关的一两条证据并说明关键缺口，完成后结束。")
         task = ("依据以上证据提出可执行的假设、对照与证伪条件，或明确主动弃权。按系统给出的 decision 模板交稿。"
@@ -352,6 +355,7 @@ def _quant_reply(endpoint, headers, model, options, system, role, evidence, spec
         if focus:
             task = focus + (" 需要取证时可先调用工具。" if tools else "")
         if draft:
+            system_text += "上一段草稿已保存。从末尾未写完处续写本节，只输出新增正文。"
             task += "\n已保存的本节末尾（可能从句中开始）：\n" + draft[-1200:]
         messages = [{"role":"system", "content":system_text},
                     {"role":"user", "content":"以下 JSON 是只读证据材料。\n" + evidence +
@@ -362,6 +366,8 @@ def _quant_reply(endpoint, headers, model, options, system, role, evidence, spec
             receipt_retry = receipt_retry_messages(role, json.loads(evidence), feature_timing)
             if receipt_retry:
                 reference, messages = receipt_retry
+                if tools:
+                    messages[1]["content"] += "需要核实原始材料时可以先调用工具。"
         payload = dict(model=model, messages=messages, **options)
         if tools:
             payload["tools"] = tools
@@ -380,6 +386,7 @@ def _quant_reply(endpoint, headers, model, options, system, role, evidence, spec
                 w in response.text.lower() for w in ("unsupported", "not support", "not allowed", "不支持")):
                 if unavailable:
                     unavailable()
+                tools = ()
                 reason = "网关不支持工具"
                 continue
             if response.status_code in (502, 503, 504, 429):
@@ -407,7 +414,7 @@ def _quant_reply(endpoint, headers, model, options, system, role, evidence, spec
             elif calls and tools and all(c.get("type") == "function" and c.get("function", {}).get("name")
                                         and isinstance(c["function"].get("arguments"), str) for c in calls):
                 reason = "调用工具"
-                return {"role":"assistant","content":None,"tool_calls":calls}
+                return {"role":"assistant","content":None,"tool_calls":calls, **({"_fragment": draft} if draft else {})}
             elif calls or stop == "tool_calls" or re.search(r"<\s*/?\s*(?:[｜|]+DSML|tool_call\b|function_calls\b)", content, re.I):
                 reason = "仅有工具标记或参数无效"
             elif not content:

@@ -8,6 +8,37 @@ from cli.quant_completion import quant_turn
 
 
 class QuantGraphReceipts(unittest.TestCase):
+    def test_section_correction_calls_tool_and_checks_the_new_citation(self):
+        schema = {"function":{"name":"probe"}}
+        tk = Mock(funds=["588170"], catalog={"probe":{}}, schemas={"probe":schema}, recheck=None)
+        tk.names.return_value = ["probe"]
+        tk.preflight.return_value = None
+        tk.excerpt.side_effect = lambda v: v
+        tk.invoke.return_value = {"source":"更正用原文", "matched":1}
+        def complete(system, user, recovery, specs=(), **kwargs):
+            def post(url, **kw):
+                if not recovery.get("conflicts"):
+                    message = {"content":"观察：引用待核对 [E-deadbeef]。"}
+                elif not recovery["evidence"]:
+                    self.assertEqual(kw["json"]["tools"], [schema])
+                    message = {"tool_calls":[{"id":"fix", "type":"function", "function":{"name":"probe","arguments":"{}"}}]}
+                else:
+                    receipt, = recovery["evidence"]
+                    self.assertEqual(receipt["result"]["source"], "更正用原文")
+                    message = {"content":f"观察：查询命中一条记录 [{receipt['id']}]。"}
+                response = Mock(status_code=200)
+                response.json.return_value = {"choices":[dict(message=message, finish_reason=(
+                    "tool_calls" if "tool_calls" in message else "stop"))]}
+                return response
+            return quant_turn("local", {}, "mock", {}, system, recovery, specs, post=post, record=lambda _: None)
+        bundle = dict(ticker="588170",as_of="2026-08-21T16:00:00+08:00",news=[],research={"question":"核实来源"})
+        role = "etf_analyst_v2"
+        result = analyze(bundle,"deep",complete,rebuild_analysts=[role],quant_tools=tk)
+        self.assertEqual(result["role_deliveries"][role]["status"], "complete")
+        self.assertIn("查询命中一条记录", result["reports"][role])
+        self.assertNotIn("E-deadbeef", result["reports"][role])
+        tk.invoke.assert_called_once()
+
     def test_general_pool_graph_keeps_role_scopes_and_retains_evidence_on_rejected_review(self):
         from cli.quant_research_tools import QuantResearchTools
         from io import StringIO
@@ -110,6 +141,35 @@ class QuantGraphReceipts(unittest.TestCase):
         self.assertEqual(delivery["status"], "complete")
         self.assertEqual([s["kind"] for s in delivery["sections"]], ["observation"])
         self.assertTrue(delivery["facts"])
+
+    def test_completed_sections_with_an_open_question_reach_the_manager(self):
+        tk = Mock(funds=["588170"], catalog={}, schemas={}, recheck=None)
+        tk.names.return_value = []
+        tk.preflight.return_value = None
+        bundle = dict(ticker="588170", as_of="2026-08-21T16:00:00+08:00", news=[], research={"question":"研究样本"})
+        replies = iter(["意见：按日期比对。\n下一问：字段是否一致？",
+                        "意见：价格字段一致。\n下一问：费用如何估计？",
+                        "意见：费用可用账本估计。\n下一问：样本外是否成立？"])
+        role = "etf_analyst_v2"
+        def complete(system, user, recovery, specs=(), **kwargs):
+            if recovery["role"] == "research_manager_v2":
+                delivered = recovery["upstream_deliveries"][role]
+                self.assertEqual(delivered["status"], "complete")
+                self.assertEqual(delivered["pending"], ["样本外是否成立？"])
+                return "假设：比较信号\n对照：原账户\n证伪条件：未改善"
+            if recovery["role"] != role:
+                return "本角色意见"
+            def post(*args, **kw):
+                response = Mock(status_code=200)
+                response.json.return_value = {"choices":[{"message":{"content":next(replies)}, "finish_reason":"stop"}]}
+                return response
+            return quant_turn("local", {}, "mock", {}, system, recovery, specs, post=post, record=lambda _: None)
+        result = analyze(bundle, "deep", complete, quant_tools=tk)
+        delivered = result["role_deliveries"][role]
+        self.assertEqual(delivered["status"], "complete")
+        self.assertEqual(len(delivered["sections"]), 3)
+        self.assertEqual(delivered["pending"], ["样本外是否成立？"])
+        self.assertIn("待查问题：样本外是否成立？", result["reports"][role])
 
     def test_partial_and_facts_only_survive_until_manager_reads_them(self):
         from cli.quant_completion import RoleReplyError
@@ -284,30 +344,38 @@ class QuantGraphReceipts(unittest.TestCase):
         self.assertEqual(len(sent["news_analyst_v2"]), 1)
         self.assertIn("模拟公告原文", str(sent["news_analyst_v2"][-1]["recent_role_queries"]))
 
-    def test_three_role_recheck_excludes_absent_opinions_and_never_calls_tools(self):
+    def test_three_role_recheck_can_page_archived_evidence_but_cannot_query_live_sources(self):
         roles = ("etf_analyst_v2","market_analyst_v2","news_analyst_v2","index","sector",
                  "financials","sentiment","bull","bear","research_manager_v2","trader_v2",
                  "risky","safe_analyst_v2","neutral","risk_manager_v2")
         initial = {r:"模型未交稿（测试）" for r in roles}
         initial.update(index="实际指数意见", news_analyst_v2="role_analysis... wait, just report field")
-        tk = Mock(funds=["588170"], catalog={}, schemas={})
-        tk.names.return_value = []
+        names = ["index_data", "read_evidence"]
+        schemas = {n:{"function":{"name":n}} for n in names}
+        tk = Mock(funds=["588170"], catalog=schemas, schemas=schemas)
+        tk.names.return_value = names
+        tk.invoke.return_value = {"receipt_page":"已归档原文","next_offset":None}
         tk.excerpt.side_effect = lambda v: v
         tk.recheck = dict(source_run="20261201T040353Z_d6ef9cce", reports=initial,
             earlier_reports={"research_manager_v2":"假设：保留原稿"}, queries=[dict(role="index",
             evidence_id="E-abcdef123456", request={"tool":"index_data","arguments":{}},result={"matched":2})])
         calls = []
         def model(system,user,recovery,**kw):
-            self.assertEqual(kw["specs"], [])
+            self.assertEqual(kw["specs"], [schemas["read_evidence"]])
             self.assertIn("E-abcdef123456", recovery["shared_queries"])
             self.assertNotIn("news_analyst_v2", recovery["upstream"])
             calls.append(recovery["role"])
+            if len(calls) == 1:
+                return {"tool_calls":[{"id":n, "function":{"name":n, "arguments":'{"evidence_id":"E-abcdef123456"}'}}
+                                      for n in names]}
+            if len(calls) == 2:
+                self.assertEqual(recovery["evidence"][-1]["result"]["receipt_page"], "已归档原文")
             return "复核交稿"
         result = analyze(dict(ticker="588170",as_of="2026-08-21T16:00:00+08:00",news=[],research={"question":"Q"}),
                          "deep", model, quant_tools=tk)
-        self.assertEqual(calls, ["research_manager_v2","trader_v2","risk_manager_v2"])
+        self.assertEqual(calls, ["research_manager_v2","research_manager_v2","trader_v2","risk_manager_v2"])
         self.assertEqual(result["research_audit"]["source"]["reports"], initial)
-        tk.invoke.assert_not_called()
+        tk.invoke.assert_called_once_with("research_manager_v2", "read_evidence", {"evidence_id":"E-abcdef123456"})
 
     def test_manager_next_turn_reads_its_new_result(self):
         class Toolkit:

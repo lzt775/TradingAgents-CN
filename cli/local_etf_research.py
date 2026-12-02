@@ -322,9 +322,12 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
         user = (f"证据材料\n{evidence}\n上游分析\n{upstream}\n补查工具记录\n{prior_tools}"
                 f"\n依次发言\n{transcript}\n本角色已完成的历史复盘\n{json.dumps(memories, ensure_ascii=False)}")
         names = toolkit.names(role)
+        if late_evidence is not None:
+            names = [name for name in names if name == "read_evidence"]
         history = state.get("history", [])
         batch_limit = 6 if quant_tools else 3
-        specs = [toolkit.schemas[name] for name in names] if late_evidence is None and state.get("batches", 0) < batch_limit else []
+        batches = state.get("batches", 0)
+        specs = [toolkit.schemas[name] for name in names] if batches < batch_limit else []
         if names and not quant_tools:
             system += ("\n可按需要使用 TradingAgents-CN 原版工具及 ETF 补查工具；"
                        "先查标题再按 news_id 查明细，每次根据上次的结果决定是否追问。"
@@ -332,7 +335,7 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
         if quant_tools:
             system += "\n以本轮研究课题为准。说明本角色的判断、依据及其适用范围。"
             if late_evidence is not None:
-                system += "\n本次复核仅依据已归档的晚到证据；指出它是否改变原判断及理由。"
+                system += "\n本次复核使用归档证据，可用 read_evidence 翻查原文。指出证据是否改变原判断及理由。"
             elif names and not specs:
                 system += "\n工具批次已用完，基于已取得的结果直接交付结论。"
         ask = complete
@@ -401,6 +404,28 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
                             late_evidence=late_evidence, previous_report=earlier_reports.get(role),
                             **current_receipts())
             streamed = []
+            def execute_batch(answer, previous_history):
+                nonlocal batches
+                if batches >= batch_limit or not specs:
+                    raise RoleReplyError("本轮无可用的补查批次")
+                updated = run_tools(role, {"history":previous_history, "pending":answer, "batches":batches},
+                                    allowed_names=names)
+                batches = updated["batches"]
+                recovery.update(current_receipts())
+                return updated
+
+            def revise(prompt, draft, issues):
+                fix_history = []
+                resume = {}
+                while True:
+                    fix = dict(recovery, draft=draft, conflicts=issues, _resume_section=resume)
+                    result = complete(system, prompt, recovery=fix, history=fix_history,
+                                      specs=specs if batches < batch_limit else ())
+                    if not isinstance(result, dict):
+                        return result
+                    updated = execute_batch(result, fix_history)
+                    fix_history, resume = updated["history"], updated["resume_section"]
+
             def accept_section(question, body, next_question, receipt_only):
                 references = role_facts(tools_used)
                 receipts = event_receipts(tools_used.values())
@@ -425,9 +450,10 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
                 if not receipt_only and (problems := issues_for(body)):
                     review_entry = dict(draft=body, issues=problems)
                     fact_reviews.setdefault(role, []).append(review_entry)
-                    fix = dict(recovery, draft=body, conflicts=problems, fact_references=references)
                     try:
-                        body = complete(system, "仅修正当前小节的证据冲突。", recovery=fix)
+                        body = revise("请按核对结果修正当前小节。", body, problems)
+                        references = role_facts(tools_used)
+                        receipts = event_receipts(tools_used.values())
                     except RoleReplyError as exc:
                         review_entry.update(unresolved=problems, correction_error=str(exc))
                         quant_tools.emit("fact_review", role=role, review=review_entry)
@@ -474,7 +500,7 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
 
             def ask(system_text, user_text, **kwargs):
                 return complete(system_text, user_text, recovery=dict(recovery, _accept_section=accept_section,
-                                                                       _resume_section=resume_section), **kwargs)
+                                    _resume_section=resume_section, _tools_left=lambda: batches < batch_limit), **kwargs)
         if quant_tools and not resume_section and role in ("news_analyst_v2","financials","sector"):
             fund = quant_tools.funds[0] if len(quant_tools.funds) == 1 else None
             lead = next_lead(list(tools_used.values()), names, fund, role)
@@ -490,16 +516,13 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
         answer = ask(system, user, specs=specs, history=history,
                      unavailable=lambda: tool_limits.update({role: "网关不支持原生工具，已使用预取证据"}))
         if quant_tools and role not in analysts:
-            batches = 0
             while isinstance(answer, dict):
-                updated = run_tools(role, {"history":history, "pending":answer})
+                updated = execute_batch(answer, history)
                 history, resume_section = updated["history"], updated["resume_section"]
-                batches += 1
-                recovery.update(current_receipts())
                 answer = ask(system, user, specs=specs if batches < batch_limit else (), history=history,
                                   unavailable=lambda: tool_limits.update({role:"网关不支持原生工具"}))
         if isinstance(answer, dict):
-            return {"pending": answer, "followup": {}}
+            return {"pending": answer, "followup": {}, "batches":batches}
         if quant_tools and streamed:
             # The callback checked each section before publishing it. Keep those
             # sections when the graph requested additional tools between answers.
@@ -508,11 +531,10 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
             if any(s["kind"] != "fact" for s in item["sections"]):
                 answer = render_report(answer, role_facts(tools_used))
             status = "facts_only" if all(s["kind"] == "fact" for s in item["sections"]) else "complete"
-            if item["pending"]:
-                answer = "部分完成\n" + answer + "\n待处理：" + "；".join(item["pending"])
-                status = "partial"
-            elif status == "facts_only":
+            if status == "facts_only":
                 answer = "仅有回执事实。\n" + answer
+            if item["pending"]:
+                answer += "\n待查问题：" + "；".join(item["pending"])
             reports[role] = answer
             publish(role, status)
             quant_tools.emit("report", role=role, text=answer)
@@ -527,8 +549,7 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
                 issues = list(conflicts)
                 if verified.get("financial_groups"):
                     issues.append("财报核验汇总：" + totals)
-                fix = dict(recovery, draft=answer, conflicts=issues)
-                answer = complete(system, correction, recovery=fix)
+                answer = revise(correction, answer, issues)
             else:
                 answer = complete(system, correction)
         if role in VIEW_ROLES and not quant_tools:
@@ -555,10 +576,9 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
                 earlier_reports.setdefault(role, answer)
                 entry = {"draft": answer, "issues": issues}
                 fact_reviews.setdefault(role, []).append(entry)
-                fix = dict(recovery, draft=answer, event_receipts=receipts, conflicts=issues,
-                           fact_references=references)
-                answer = complete(system, "请纠正所列冲突。分段统计写明时段、单位和口径；亦可使用证据编号。保留本角色可验证的分析。\n" +
-                                  json.dumps(fix, ensure_ascii=False), recovery=fix)
+                answer = revise("请核对引用并修正报告中的冲突。", answer, issues)
+                references = role_facts(tools_used)
+                receipts = event_receipts(tools_used.values())
                 if remaining := check(answer):
                     entry.update(rejected_revision=answer, unresolved=remaining)
                     quant_tools.emit("fact_review", role=role, review=entry)
@@ -589,7 +609,7 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
         path.append(role)
         return {"pending": {}}
 
-    def run_tools(role, state):
+    def run_tools(role, state, allowed_names=None):
         message = dict(state["pending"])
         resume_section = message.pop("_resume_section", {})
         followup = state.get("followup")
@@ -600,7 +620,7 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
             name = call["function"]["name"]
             try:
                 args = json.loads(call["function"]["arguments"])
-                if not isinstance(args, dict) or name not in toolkit.names(role):
+                if not isinstance(args, dict) or name not in (toolkit.names(role) if allowed_names is None else allowed_names):
                     raise ValueError("无效工具或参数")
                 data = record_query(role, name, args, "followup" if followup else "model", followup)
             except (ValueError, KeyError, TypeError):
@@ -654,7 +674,7 @@ def analyze(bundle, mode, complete, debate_rounds=1, risk_rounds=1, rebuild_anal
             review(role, {}, parents, late_evidence=late)
         return dict(reports=reports, earlier_reports=earlier_reports, role_deliveries=role_deliveries, research_audit={
             "graph":"TradingAgents-CN", "roles":path, "tools":tools_used, "tool_limits":tool_limits,
-            "fact_reviews":fact_reviews, "available_tools":{r:[] for r in path},
+            "fact_reviews":fact_reviews, "available_tools":{r:[n for n in toolkit.names(r) if n == "read_evidence"] for r in path},
             "source":{"run":recheck["source_run"], "roles":list(recheck["reports"]), "reports":recheck["reports"],
                       "earlier_reports":recheck.get("earlier_reports",{}), "excluded":excluded}})
 

@@ -63,6 +63,17 @@ class QuantModelTurn(unittest.TestCase):
             self.turn("news", [self.answer("半份正文", "length"), self.answer("")])
         self.assertEqual([e["status"] for e in self.logs], ["输出被截断", "空正文"])
 
+    def test_truncated_section_can_query_then_continue_its_draft(self):
+        spec = [{"type":"function", "function":{"name":"read_evidence"}}]
+        tool = {"message":{"tool_calls":[{"type":"function", "id":"page",
+                "function":{"name":"read_evidence","arguments":"{}"}}]}, "finish_reason":"tool_calls"}
+        draft = "观察：原公告披露于"
+        pending = self.turn("news", [self.answer(draft, "length"), tool], specs=spec)
+        self.assertEqual(self.requests[-1]["tools"], spec)
+        self.assertEqual(pending["_resume_section"]["fragment"], draft)
+        body = self.turn("news", [self.answer("十月。")], specs=spec, _resume_section=pending["_resume_section"])
+        self.assertEqual(body, draft + "十月。")
+
     def test_output_limit_retry_uses_the_same_receipts_and_upstream_material(self):
         receipts = [dict(id=f"E-{i}", tool="lookup_market", result="行情" * 450) for i in range(5)]
         shared = {r["id"]: dict(request={"tool": r["tool"]}, coverage={"day": i})
